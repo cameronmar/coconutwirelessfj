@@ -1940,6 +1940,7 @@ def tester_tutorial(request):
     enrolment = TesterEnrolment.objects.filter(user=request.user).first()
     if not enrolment:
         raise Http404
+    testers.sync_streak(enrolment)  # a missed day puts them back on Day 1
     today_day = enrolment.current_day()
     completions = {c.task.day: c for c in enrolment.completions.select_related('task')}
     on_time = enrolment.on_time_days()
@@ -1959,8 +1960,18 @@ def tester_tutorial(request):
         'today_day': today_day,
         'total_days': TESTER_PROGRAM_DAYS,
         'completed_count': len(completions),
-        'streak': enrolment.streak(),
+        'days_left': TESTER_PROGRAM_DAYS - len(completions),
+        'restarted_today': enrolment.restarted_on == timezone.localdate(),
     })
+
+
+@login_required
+@require_POST
+def tester_task_bubble_dismiss(request):
+    """Closes the "today's task is waiting" pop-up bubble for the rest of
+    today (it comes back tomorrow, or sooner on a fresh login)."""
+    request.session['tester_task_bubble_dismissed'] = timezone.localdate().isoformat()
+    return redirect(_safe_google_redirect(request, request.POST.get('next', '')))
 
 
 @login_required
@@ -2001,7 +2012,7 @@ def tester_complete_task(request, day):
     if testers.complete_task(enrolment, task, request.POST.get('feedback', '')[:2000]):
         flash.success(request, f'Day {day} marked as done — vinaka!')
     else:
-        flash.error(request, "That task isn't available yet.")
+        flash.error(request, "That task isn't available — only today's task can be marked as done.")
     return redirect('tester_tutorial')
 
 

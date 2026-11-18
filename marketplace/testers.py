@@ -12,11 +12,18 @@ Flow:
   2. The admin confirms from the Tester Enrolments admin (or adds a user
      there directly) → enrol() starts the tutorial today, sends the
      enrolment confirmation and Day 1's task.
-  3. Every morning `python manage.py send_tester_daily_tasks` calls
-     send_due_task() for each enrolled tester.
-  4. Testers mark each day done at /testers/ → complete_task(). Finishing
-     all 14 marks the enrolment completed and, while slots remain, awards
-     the platform fee credit (spent by apply_fee_credit()).
+  3. `python manage.py send_tester_daily_tasks` (scheduled for 7am and 7pm
+     Fiji time) calls run_scheduled_notifications(): from 7am each enrolled
+     tester gets "you have an app testing task to complete today"
+     (send_due_task), and from 7pm anyone who still hasn't done it gets
+     "there is still time to complete your task" (send_evening_reminder).
+     On any page they open that day, a pop-up bubble takes them straight
+     to the task (context_processors.tester_task_due).
+  4. Testers mark each day done at /testers/ → complete_task(). The 14 days
+     must be consecutive: a day that ends without its task done sends the
+     tester back to Day 1 (sync_streak). Finishing all 14 in a row marks
+     the enrolment completed and, while slots remain, awards the platform
+     fee credit (spent by apply_fee_credit()).
 
 Every notification is logged as an in-app PlatformNotice and also sent as an
 Android push (if the user has the app) and an email — all best-effort, so a
@@ -60,8 +67,16 @@ def reward_slots_remaining():
 from .utils import _send_email_notice, notify_admin, send_fcm_push
 
 
+MORNING_HOUR = 7   # Fiji time: "you have a task to complete today"
+EVENING_HOUR = 19  # Fiji time: "there is still time to complete your task"
+
+
 def _absolute(path):
     return f'{settings.SITE_URL}{path}' if settings.SITE_URL else path
+
+
+def _task_url():
+    return _absolute(reverse('tester_tutorial')) + '#today'
 
 
 def _notify(user, notice_type, subject, body, push_body):
@@ -144,6 +159,8 @@ def enrol(enrolment, enrolled_by=None):
         enrolment.enrolled_by = enrolled_by
         enrolment.start_date = timezone.localdate()
         enrolment.last_task_notified_day = 0
+        enrolment.last_reminder_date = None
+        enrolment.restarted_on = None
         enrolment.save()
     user = enrolment.user
     subject = "You're enrolled as a Coconut Wireless app tester"
@@ -154,6 +171,8 @@ def enrol(enrolment, enrolled_by=None):
         f"Each day for the next {TESTER_PROGRAM_DAYS} days we'll send you one short task to try in the app. "
         f"Please open the app every day, do that day's task, and tap \"Mark as done\" — "
         f"using the app on {TESTER_PROGRAM_DAYS} days in a row is what helps us launch on Google Play.\n\n"
+        f"The {TESTER_PROGRAM_DAYS} days have to be in a row: if you miss a day, your count starts again "
+        f"from Day 1. We'll remind you at 7am each day, and again at 7pm if your task is still waiting.\n\n"
         f'See your tasks and progress here: {_absolute(reverse("tester_tutorial"))}\n\n'
         f'Vinaka,\nThe Coconut Wireless Network Team'
     )
@@ -163,12 +182,55 @@ def enrol(enrolment, enrolled_by=None):
     return True
 
 
+def sync_streak(enrolment, today=None):
+    """The 14 days must be consecutive. If a day ended without its task
+    being done on that day, wipe the tester's progress and make today Day 1
+    again. Called before anything reads or changes a tester's progress (the
+    tutorial page, the pop-up bubble, completing a task, the notification
+    cron), so the reset happens no matter which comes first. Returns True
+    if the tester was put back to Day 1."""
+    today = today or timezone.localdate()
+    if not enrolment.missed_a_day(today):
+        return False
+    with transaction.atomic():
+        done = list(enrolment.completions.select_related('task'))
+        # Completions are wiped, so keep anything the tester told us.
+        feedback = [f'Day {c.task.day}: {c.feedback}' for c in done if c.feedback]
+        if feedback:
+            note = f'Feedback from the run that ended {today:%d %b %Y} (missed a day):\n' + '\n'.join(feedback)
+            enrolment.admin_notes = f'{enrolment.admin_notes}\n\n{note}'.strip()
+        enrolment.completions.all().delete()
+        enrolment.start_date = today
+        enrolment.last_task_notified_day = 0
+        if done:
+            # Someone who never got going just keeps starting at Day 1 —
+            # only tell them they lost a streak if they had one.
+            enrolment.restarted_on = today
+            enrolment.restart_count += 1
+        enrolment.save(update_fields=[
+            'admin_notes', 'start_date', 'last_task_notified_day', 'restarted_on', 'restart_count',
+        ])
+    return True
+
+
+def todays_task_due(enrolment, today=None):
+    """Today's TesterTask if the tester still has to do it, else None."""
+    if enrolment.status != TesterEnrolment.STATUS_ENROLLED:
+        return None
+    sync_streak(enrolment, today)
+    day = enrolment.current_day(today)
+    if day < 1 or day in enrolment.completed_days():
+        return None
+    return TesterTask.objects.filter(day=day).first()
+
+
 def send_due_task(enrolment, today=None):
-    """Send today's task if it hasn't been sent yet. Only the current day's
-    task is notified — a tester who missed days isn't flooded with a
-    backlog, but can still see and complete earlier tasks at /testers/."""
+    """Send the "you have an app testing task to complete today" notice
+    (in-app + push + email) if it hasn't been sent for today's day yet."""
     if enrolment.status != TesterEnrolment.STATUS_ENROLLED:
         return False
+    today = today or timezone.localdate()
+    sync_streak(enrolment, today)
     day = enrolment.current_day(today)
     if day < 1 or day <= enrolment.last_task_notified_day:
         return False
@@ -176,26 +238,89 @@ def send_due_task(enrolment, today=None):
     if not task:
         return False
     user = enrolment.user
-    subject = f'App tester day {day} of {TESTER_PROGRAM_DAYS}: {task.title}'
+    restarted = enrolment.restarted_on == today
+    subject = f'You have an app testing task to complete today (day {day} of {TESTER_PROGRAM_DAYS})'
+    restart_line = (
+        f'You missed a day, so your {TESTER_PROGRAM_DAYS} days in a row have started again from Day 1. '
+        f"No worries, let's go again!\n\n"
+    ) if restarted else ''
     body = (
         f'Bula {user.first_name},\n\n'
-        f"Here's today's app tester task (day {day} of {TESTER_PROGRAM_DAYS}):\n\n"
+        f'{restart_line}'
+        f'You have an app testing task to complete today (day {day} of {TESTER_PROGRAM_DAYS}):\n\n'
         f'{task.title}\n{task.instructions}\n\n'
-        f'When you\'ve done it, mark it complete here: {_absolute(reverse("tester_tutorial"))}\n\n'
+        f'Open the app, do the task, and mark it as done here: {_task_url()}\n\n'
+        f'Remember, the {TESTER_PROGRAM_DAYS} days have to be in a row. If you miss a day, '
+        f'your count starts again from Day 1.\n\n'
         f'Vinaka,\nThe Coconut Wireless Network Team'
     )
-    _notify(user, PlatformNotice.TYPE_TESTER_DAILY_TASK, subject, body, f'Day {day}: {task.title}')
+    if restarted:
+        push = f'You missed a day, so you are back on Day 1. Today: {task.title}'
+    else:
+        push = f"Day {day}: {task.title}. Tap to complete today's app testing task."
+    _notify(user, PlatformNotice.TYPE_TESTER_DAILY_TASK, subject, body, push)
     enrolment.last_task_notified_day = day
     enrolment.save(update_fields=['last_task_notified_day'])
     return True
 
 
+def send_evening_reminder(enrolment, today=None):
+    """Send the "there is still time to complete your task" notice, once a
+    day, to a tester who hasn't done today's task yet."""
+    today = today or timezone.localdate()
+    if enrolment.last_reminder_date == today:
+        return False
+    task = todays_task_due(enrolment, today)
+    if not task:
+        return False
+    user = enrolment.user
+    subject = 'There is still time to complete your app testing task'
+    body = (
+        f'Bula {user.first_name},\n\n'
+        f"There is still time to complete today's app testing task "
+        f'(day {task.day} of {TESTER_PROGRAM_DAYS}):\n\n'
+        f'{task.title}\n{task.instructions}\n\n'
+        f'Mark it as done before midnight tonight (Fiji time) here: {_task_url()}\n\n'
+        f'If today is missed, your {TESTER_PROGRAM_DAYS} days in a row start again from Day 1.\n\n'
+        f'Vinaka,\nThe Coconut Wireless Network Team'
+    )
+    _notify(user, PlatformNotice.TYPE_TESTER_REMINDER, subject, body,
+            f'Day {task.day}: {task.title}. Complete it before midnight to keep your streak.')
+    enrolment.last_reminder_date = today
+    enrolment.save(update_fields=['last_reminder_date'])
+    return True
+
+
+def run_scheduled_notifications(now=None):
+    """What the send_tester_daily_tasks cron runs. Works out from the Fiji
+    clock what is due, so it is safe to run at any time and any number of
+    times a day: from 7am each tester gets today's task, from 7pm anyone
+    who still hasn't done it gets the reminder, each at most once a day.
+    Returns (task notices sent, reminders sent)."""
+    now = timezone.localtime(now)
+    today = now.date()
+    tasks = reminders = 0
+    enrolments = TesterEnrolment.objects.filter(
+        status=TesterEnrolment.STATUS_ENROLLED,
+    ).select_related('user')
+    for enrolment in enrolments:
+        sync_streak(enrolment, today)
+        if now.hour >= MORNING_HOUR and send_due_task(enrolment, today):
+            tasks += 1
+        if now.hour >= EVENING_HOUR and send_evening_reminder(enrolment, today):
+            reminders += 1
+    return tasks, reminders
+
+
 def complete_task(enrolment, task, feedback=''):
-    """Mark a task done. Only tasks that have unlocked (day <= today's day)
-    can be completed. Returns the completion, or None if not allowed."""
-    if enrolment.status not in (TesterEnrolment.STATUS_ENROLLED, TesterEnrolment.STATUS_COMPLETED):
+    """Mark today's task done. Only today's task can be completed: earlier
+    days are either already done or, if one was missed, the tester has been
+    put back to Day 1 (sync_streak). Returns the completion, or None if
+    not allowed."""
+    if enrolment.status != TesterEnrolment.STATUS_ENROLLED:
         return None
-    if task.day > enrolment.current_day():
+    sync_streak(enrolment)
+    if task.day != enrolment.current_day():
         return None
     completion, _ = TesterTaskCompletion.objects.get_or_create(
         enrolment=enrolment, task=task, defaults={'feedback': (feedback or '').strip()},
@@ -218,7 +343,7 @@ def complete_task(enrolment, task, feedback=''):
             subject=f'App tester finished the {TESTER_PROGRAM_DAYS}-day tutorial: {enrolment.user.full_name}',
             body=(
                 f'{enrolment.user.full_name} ({enrolment.user.email}) has completed all '
-                f'{TESTER_PROGRAM_DAYS} tester tasks ({len(enrolment.on_time_days())} on the day itself).\n\n'
+                f'{TESTER_PROGRAM_DAYS} tester tasks on {TESTER_PROGRAM_DAYS} consecutive days.\n\n'
                 f'{reward_line}'
             ),
         )

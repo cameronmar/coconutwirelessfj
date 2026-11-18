@@ -1765,18 +1765,22 @@ class TesterEnrolmentAdmin(admin.ModelAdmin):
     """The "tutorial" section: confirm testers who ticked "I'm an app
     tester" at signup (or add a user directly), then track their 14 days.
     Enrolling — via the action, or by saving with status "Enrolled" — starts
-    the tutorial today and sends the confirmation and Day 1's task."""
+    the tutorial today and sends the confirmation and Day 1's task. The 14
+    days must be consecutive: a tester who misses a day goes back to Day 1
+    automatically ("Restarts" counts how often)."""
     list_display = ['user', 'user_email', 'status', 'source', 'requested_at', 'start_date',
-                    'day_display', 'completed_display', 'on_time_display', 'streak_display', 'rewarded']
+                    'day_display', 'streak_display', 'restart_count', 'rewarded']
     list_filter = ['status', 'source']
     search_fields = ['user__email', 'user__first_name', 'user__last_name']
     raw_id_fields = ['user']
     list_select_related = ['user']
     readonly_fields = ['requested_at', 'enrolled_at', 'enrolled_by', 'start_date',
-                       'last_task_notified_day', 'progress_summary', 'reward_credit_awarded_at']
+                       'last_task_notified_day', 'last_reminder_date', 'restarted_on', 'restart_count',
+                       'progress_summary', 'reward_credit_awarded_at']
     fields = ['user', 'status', 'source', 'confirmed_play_email', 'confirmed_android_device',
               'admin_notes', 'progress_summary', 'requested_at', 'enrolled_at', 'enrolled_by',
-              'start_date', 'last_task_notified_day', 'reward_credit_awarded_at']
+              'start_date', 'last_task_notified_day', 'last_reminder_date', 'restarted_on', 'restart_count',
+              'reward_credit_awarded_at']
     inlines = [TesterTaskCompletionInline]
     actions = ['enrol_testers', 'decline_testers', 'restart_testers']
 
@@ -1792,15 +1796,7 @@ class TesterEnrolmentAdmin(admin.ModelAdmin):
     def day_display(self, obj):
         return f'{obj.current_day()}/{TESTER_PROGRAM_DAYS}' if obj.start_date else '—'
 
-    @admin.display(description='Done')
-    def completed_display(self, obj):
-        return f'{obj.completions.count()}/{TESTER_PROGRAM_DAYS}'
-
-    @admin.display(description='On the day')
-    def on_time_display(self, obj):
-        return len(obj.on_time_days())
-
-    @admin.display(description='Streak')
+    @admin.display(description='Days in a row')
     def streak_display(self, obj):
         return obj.streak() if obj.start_date else '—'
 
@@ -1815,10 +1811,10 @@ class TesterEnrolmentAdmin(admin.ModelAdmin):
         for day in range(1, TESTER_PROGRAM_DAYS + 1):
             if day in on_time:
                 mark, title = '✅', 'done on the day'
-            elif day in done:
-                mark, title = '☑️', 'done late'
-            elif day < today:
-                mark, title = '❌', 'missed'
+            elif day in done or day < today:
+                # Goes back to Day 1 the next time the tester opens the app
+                # or the notification cron runs.
+                mark, title = '❌', 'missed — will restart from Day 1'
             elif day == today:
                 mark, title = '⏳', 'today'
             else:

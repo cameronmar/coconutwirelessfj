@@ -20,7 +20,8 @@
 .tt-date{font-size:.75rem;color:var(--muted);white-space:nowrap;}
 .tt-body{font-size:.87rem;line-height:1.55;margin:6px 0 0;}
 .tt-done{font-size:.82rem;color:#2f6b2f;margin-top:8px;}
-.tt-late{color:var(--muted);}
+.tt-restart{background:#fff7e0;border:1px solid #ffe2a8;border-radius:10px;padding:10px 12px;font-size:.87rem;margin:0 0 20px;}
+.tt-day{scroll-margin-top:90px;}
 .tt-form textarea{width:100%;margin:10px 0 8px;box-sizing:border-box;}
 .tt-badge{display:inline-block;font-size:.72rem;font-weight:700;color:var(--blue);background:var(--blue-light);border-radius:6px;padding:2px 8px;margin-left:6px;}
 @media (max-width:480px){.tt-stat b{font-size:1.2rem;}}
@@ -38,18 +39,21 @@
   {% else %}
     <p class="tt-sub">
       {% if enrolment.status == 'completed' %}You've finished all {{ total_days }} days — vinaka vakalevu for testing!
-      {% else %}Open the app every day, do that day's task, and tap <strong>Mark as done</strong>. Using the app {{ total_days }} days in a row helps us launch on Google Play.{% endif %}
+      {% else %}Open the app every day, do that day's task, and tap <strong>Mark as done</strong>. Using the app {{ total_days }} days in a row helps us launch on Google Play. The days have to be in a row: <strong>if you miss a day, your count starts again from Day 1</strong>.{% endif %}
     </p>
+    {% if restarted_today and enrolment.status == 'enrolled' %}
+    <p class="tt-restart">You missed a day, so your {{ total_days }} days in a row have started again. Today is Day 1 — let's go again!</p>
+    {% endif %}
 
     <div class="tt-stats">
       <div class="tt-stat"><b>{{ today_day }}/{{ total_days }}</b><span>Today is day</span></div>
-      <div class="tt-stat"><b>{{ completed_count }}</b><span>Tasks done</span></div>
-      <div class="tt-stat"><b>{{ streak }}🔥</b><span>Day streak</span></div>
+      <div class="tt-stat"><b>{{ completed_count }}🔥</b><span>Days in a row</span></div>
+      <div class="tt-stat"><b>{{ days_left }}</b><span>Days to go</span></div>
     </div>
     <div class="tt-bar" role="progressbar" aria-valuemin="0" aria-valuemax="{{ total_days }}" aria-valuenow="{{ completed_count }}"><i style="width:{% widthratio completed_count total_days 100 %}%"></i></div>
 
     {% for d in days %}
-    <div class="tt-day{% if d.is_today %} today{% endif %}{% if not d.unlocked %} locked{% endif %}">
+    <div class="tt-day{% if d.is_today %} today{% endif %}{% if not d.unlocked %} locked{% endif %}"{% if d.is_today %} id="today"{% endif %}>
       <div class="tt-hdr">
         <div class="tt-name">Day {{ d.task.day }}: {% if d.unlocked %}{{ d.task.title }}{% else %}Unlocks {{ d.date|date:"D j M" }}{% endif %}{% if d.is_today %}<span class="tt-badge">Today</span>{% endif %}</div>
         <div class="tt-date">{{ d.date|date:"j M" }}</div>
@@ -57,8 +61,8 @@
       {% if d.unlocked %}
         <p class="tt-body">{{ d.task.instructions }}{% if d.task.link_path %} <a href="{{ d.task.link_path }}">Go there →</a>{% endif %}</p>
         {% if d.completion %}
-          <div class="tt-done">✅ Done {{ d.completion.completed_at|date:"D j M, H:i" }}{% if not d.on_time %} <span class="tt-late">(completed late)</span>{% endif %}</div>
-        {% else %}
+          <div class="tt-done">✅ Done {{ d.completion.completed_at|date:"D j M, H:i" }}</div>
+        {% elif d.is_today and enrolment.status == 'enrolled' %}
           <form method="post" action="{% url 'tester_complete_task' d.task.day %}" class="tt-form">
             {% csrf_token %}
             <textarea name="feedback" rows="2" class="form-input" maxlength="2000" placeholder="Optional: anything you noticed, liked, or that didn't work?"></textarea>

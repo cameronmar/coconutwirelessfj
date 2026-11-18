@@ -1600,6 +1600,7 @@ class PlatformNotice(models.Model):
     TYPE_ACCOUNT_MIGRATED  = 'account_migrated'
     TYPE_TESTER_ENROLLED   = 'tester_enrolled'
     TYPE_TESTER_DAILY_TASK = 'tester_daily_task'
+    TYPE_TESTER_REMINDER   = 'tester_reminder'
     TYPE_CHOICES = [
         (TYPE_WELCOME,          'Welcome Message'),
         (TYPE_INVOICE,          'Invoice Notice'),
@@ -1615,6 +1616,7 @@ class PlatformNotice(models.Model):
         (TYPE_ACCOUNT_MIGRATED, 'Account Migrated to Local Professional'),
         (TYPE_TESTER_ENROLLED,  'App Tester Enrolment Confirmed'),
         (TYPE_TESTER_DAILY_TASK, 'App Tester Daily Task'),
+        (TYPE_TESTER_REMINDER,  'App Tester Evening Reminder'),
     ]
 
     CHANNEL_EMAIL       = 'email'
@@ -2215,6 +2217,17 @@ class TesterEnrolment(models.Model):
     last_task_notified_day = models.PositiveSmallIntegerField(
         default=0, help_text='Highest tutorial day a task notification has been sent for.',
     )
+    last_reminder_date = models.DateField(
+        null=True, blank=True,
+        help_text='Fiji date the last 7pm "still time to complete your task" reminder was sent for.',
+    )
+    restarted_on = models.DateField(
+        null=True, blank=True,
+        help_text='Fiji date the tester last missed a day and was put back to Day 1.',
+    )
+    restart_count = models.PositiveSmallIntegerField(
+        default=0, help_text='How many times this tester missed a day and had their 14 days start again.',
+    )
     reward_credit_awarded_at = models.DateTimeField(
         null=True, blank=True,
         help_text=f'Set when this tester was one of the first {TESTER_REWARD_SLOTS} to finish and got the fee credit.',
@@ -2240,6 +2253,19 @@ class TesterEnrolment(models.Model):
         if day < 1:
             return 0
         return min(day, TESTER_PROGRAM_DAYS)
+
+    def missed_a_day(self, today=None):
+        """True if a tutorial day before `today` ended without its task being
+        done on that day. The 14 days must be consecutive, so this is what
+        sends a tester back to Day 1 (testers.sync_streak)."""
+        if self.status != self.STATUS_ENROLLED or not self.start_date:
+            return False
+        from django.utils import timezone as dj_tz
+        today = today or dj_tz.localdate()
+        days_over = min((today - self.start_date).days, TESTER_PROGRAM_DAYS)
+        if days_over < 1:
+            return False
+        return not set(range(1, days_over + 1)) <= self.on_time_days()
 
     def date_for_day(self, day):
         from datetime import timedelta
