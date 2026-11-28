@@ -135,6 +135,7 @@ TEMPLATES = [
                 'marketplace.context_processors.minor_session',
                 'marketplace.context_processors.header_counts',
                 'marketplace.context_processors.tester_welcome',
+                'marketplace.context_processors.tester_task_due',
             ],
         },
     },

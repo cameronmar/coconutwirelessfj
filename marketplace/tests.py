@@ -4840,15 +4840,32 @@ class AppTesterProgramTests(TestCase):
         self.assertFalse(TesterEnrolment.objects.exists())
         self.assertNotContains(self.client.get(reverse('client_dashboard'), secure=True), 'Are you an app tester')
 
-    def _finish_all_days(self, enrolment):
+    def _at(self, day, hour):
+        """An aware Fiji datetime at `hour` o'clock on `day`."""
+        from datetime import datetime, time
+        return django_timezone.make_aware(datetime.combine(day, time(hour)))
+
+    def _backdate(self, enrolment, days_done):
+        """Pretend the tutorial started `days_done` days ago and every one of
+        those days' tasks was done on the day itself (so today is the next day)."""
         from datetime import timedelta
+        from .models import TesterTask, TesterTaskCompletion
+        start = django_timezone.localdate() - timedelta(days=days_done)
+        enrolment.start_date = start
+        enrolment.last_task_notified_day = days_done
+        enrolment.save()
+        for task in TesterTask.objects.filter(day__lte=days_done):
+            c = TesterTaskCompletion.objects.create(enrolment=enrolment, task=task, feedback=f'day {task.day} ok')
+            TesterTaskCompletion.objects.filter(pk=c.pk).update(
+                completed_at=self._at(start + timedelta(days=task.day - 1), 12),
+            )
+
+    def _finish_all_days(self, enrolment):
         from .models import TesterTask
         from .testers import complete_task, enrol
         enrol(enrolment)
-        enrolment.start_date = django_timezone.localdate() - timedelta(days=13)
-        enrolment.save()
-        for task in TesterTask.objects.all():
-            complete_task(enrolment, task)
+        self._backdate(enrolment, 13)
+        complete_task(enrolment, TesterTask.objects.get(day=14))
         enrolment.refresh_from_db()
         enrolment.user.refresh_from_db()
 
@@ -4897,59 +4914,146 @@ class AppTesterProgramTests(TestCase):
 
     def test_daily_task_sent_once_per_day_and_advances(self):
         from datetime import timedelta
-        from .models import PlatformNotice
-        from .testers import enrol, send_due_task
+        from .models import PlatformNotice, TesterTask
+        from .testers import complete_task, enrol, send_due_task
         enrolment = self._make_tester()
         enrol(enrolment)
         today = django_timezone.localdate()
         self.assertFalse(send_due_task(enrolment, today))  # day 1 already sent on enrol
+        complete_task(enrolment, TesterTask.objects.get(day=1))
         self.assertTrue(send_due_task(enrolment, today + timedelta(days=1)))
         self.assertFalse(send_due_task(enrolment, today + timedelta(days=1)))
-        self.assertTrue(send_due_task(enrolment, today + timedelta(days=5)))  # no backlog of missed days
-        self.assertEqual(enrolment.last_task_notified_day, 6)
-        self.assertEqual(PlatformNotice.objects.filter(
+        self.assertEqual(enrolment.last_task_notified_day, 2)
+        notices = PlatformNotice.objects.filter(
             recipient=enrolment.user, notice_type=PlatformNotice.TYPE_TESTER_DAILY_TASK,
-            channel=PlatformNotice.CHANNEL_IN_PLATFORM).count(), 3)
+            channel=PlatformNotice.CHANNEL_IN_PLATFORM)
+        self.assertEqual(notices.count(), 2)
+        self.assertTrue(notices.filter(subject='You have an app testing task to complete today (day 2 of 14)').exists())
+
+    def test_task_and_reminder_are_emailed(self):
+        from django.core import mail
+        from .testers import enrol, send_evening_reminder
+        enrolment = self._make_tester()
+        enrol(enrolment)
+        to_tester = [m for m in mail.outbox if m.to == [enrolment.user.email]]
+        self.assertTrue(any('You have an app testing task to complete today' in m.subject for m in to_tester))
+        self.assertTrue(send_evening_reminder(enrolment))
+        self.assertEqual(mail.outbox[-1].to, [enrolment.user.email])
+        self.assertEqual(mail.outbox[-1].subject, 'There is still time to complete your app testing task')
+        self.assertIn('/testers/#today', mail.outbox[-1].body)
+
+    def test_missing_a_day_resets_to_day_one(self):
+        from datetime import timedelta
+        from .models import PlatformNotice, TesterTask
+        from .testers import complete_task, enrol, send_due_task, sync_streak
+        enrolment = self._make_tester()
+        enrol(enrolment)
+        self._backdate(enrolment, 5)  # days 1-5 done on the day; today is day 6
+        today = django_timezone.localdate()
+        self.assertFalse(sync_streak(enrolment, today))  # nothing missed yet
+        self.assertEqual(enrolment.current_day(), 6)
+        # Day 6 goes by without the task being done.
+        tomorrow = today + timedelta(days=1)
+        self.assertTrue(sync_streak(enrolment, tomorrow))
+        enrolment.refresh_from_db()
+        self.assertEqual(enrolment.start_date, tomorrow)
+        self.assertEqual(enrolment.current_day(tomorrow), 1)
+        self.assertEqual(enrolment.completions.count(), 0)
+        self.assertEqual(enrolment.restart_count, 1)
+        self.assertEqual(enrolment.restarted_on, tomorrow)
+        self.assertIn('Day 3: day 3 ok', enrolment.admin_notes)  # feedback survives the wipe
+        # The next morning's message is Day 1 again and says why.
+        self.assertTrue(send_due_task(enrolment, tomorrow))
+        notice = PlatformNotice.objects.filter(
+            recipient=enrolment.user, notice_type=PlatformNotice.TYPE_TESTER_DAILY_TASK,
+            channel=PlatformNotice.CHANNEL_IN_PLATFORM).latest('pk')
+        self.assertIn('day 1 of 14', notice.subject)
+        self.assertIn('You missed a day', notice.body)
+
+    def test_missed_day_cannot_be_completed_late(self):
+        from datetime import timedelta
+        from .models import TesterTask
+        from .testers import complete_task, enrol
+        enrolment = self._make_tester()
+        enrol(enrolment)
+        # Day 1 was yesterday and never done: no catching up, back to Day 1 today.
+        enrolment.start_date = django_timezone.localdate() - timedelta(days=1)
+        enrolment.save()
+        self.assertIsNone(complete_task(enrolment, TesterTask.objects.get(day=2)))
+        enrolment.refresh_from_db()
+        self.assertEqual(enrolment.start_date, django_timezone.localdate())
+        self.assertEqual(enrolment.restart_count, 0)  # had no streak to lose
+        self.assertIsNotNone(complete_task(enrolment, TesterTask.objects.get(day=1)))
 
     def test_requested_testers_get_no_daily_tasks(self):
         from .testers import send_due_task
         self.assertFalse(send_due_task(self._make_tester()))
 
-    def test_daily_command_sends_due_tasks(self):
-        from datetime import timedelta
-        from .testers import enrol
-        enrolment = self._make_tester()
-        enrol(enrolment)
-        enrolment.start_date = django_timezone.localdate() - timedelta(days=1)
-        enrolment.save()
+    def test_scheduled_run_sends_task_at_7am_and_reminder_at_7pm(self):
+        from .models import PlatformNotice, TesterTask
+        from .testers import complete_task, enrol, run_scheduled_notifications
+        done, waiting = self._make_tester('done@example.com'), self._make_tester('waiting@example.com')
+        for enrolment in (done, waiting):
+            enrol(enrolment)
+            self._backdate(enrolment, 1)  # day 1 done yesterday; today is day 2
+        today = django_timezone.localdate()
+        self.assertEqual(run_scheduled_notifications(self._at(today, 6)), (0, 0))   # before 7am
+        self.assertEqual(run_scheduled_notifications(self._at(today, 7)), (2, 0))   # 7am: today's task
+        self.assertEqual(run_scheduled_notifications(self._at(today, 12)), (0, 0))  # only once
+        done.refresh_from_db()
+        complete_task(done, TesterTask.objects.get(day=2))
+        self.assertEqual(run_scheduled_notifications(self._at(today, 19)), (0, 1))  # 7pm: only who hasn't done it
+        self.assertEqual(run_scheduled_notifications(self._at(today, 21)), (0, 0))  # only once
+        reminders = PlatformNotice.objects.filter(
+            notice_type=PlatformNotice.TYPE_TESTER_REMINDER, channel=PlatformNotice.CHANNEL_IN_PLATFORM)
+        self.assertEqual([n.recipient for n in reminders], [waiting.user])
+
+    def test_daily_command_runs(self):
         out = StringIO()
         call_command('send_tester_daily_tasks', stdout=out)
-        self.assertIn('Sent 1', out.getvalue())
-        enrolment.refresh_from_db()
-        self.assertEqual(enrolment.last_task_notified_day, 2)
+        self.assertIn('tester task notification(s)', out.getvalue())
 
     def test_complete_task_rules_streak_and_completion(self):
-        from datetime import datetime, time, timedelta
-        from .models import TesterEnrolment, TesterTask, TesterTaskCompletion
+        from .models import TesterEnrolment, TesterTask
         from .testers import complete_task, enrol
         enrolment = self._make_tester()
         enrol(enrolment)
         self.assertIsNone(complete_task(enrolment, TesterTask.objects.get(day=2)))  # locked
         # Tutorial started 13 days ago (today is day 14); days 1-13 were each
         # done on the day, then day 14 is done now.
-        start = django_timezone.localdate() - timedelta(days=13)
-        enrolment.start_date = start
-        enrolment.save()
-        for task in TesterTask.objects.filter(day__lte=13):
-            c = complete_task(enrolment, task, feedback=f'day {task.day} ok')
-            when = django_timezone.make_aware(datetime.combine(start + timedelta(days=task.day - 1), time(12)))
-            TesterTaskCompletion.objects.filter(pk=c.pk).update(completed_at=when)
+        self._backdate(enrolment, 13)
         self.assertEqual(enrolment.streak(), 13)
+        self.assertIsNone(complete_task(enrolment, TesterTask.objects.get(day=3)))  # only today's task
         complete_task(enrolment, TesterTask.objects.get(day=14))
         enrolment.refresh_from_db()
         self.assertEqual(enrolment.status, TesterEnrolment.STATUS_COMPLETED)
         self.assertEqual(enrolment.streak(), 14)
         self.assertEqual(len(enrolment.on_time_days()), 14)
+
+    def test_task_due_bubble_shows_until_done_or_dismissed(self):
+        from .testers import enrol
+        enrolment = self._make_tester()
+        self.client.login(username=enrolment.user.email, password='pass12345')
+        home = reverse('client_dashboard')
+        self.assertNotContains(self.client.get(home, secure=True), 'your app tester task is waiting')  # not enrolled yet
+        enrol(enrolment)
+        response = self.client.get(home, secure=True)
+        self.assertContains(response, 'your app tester task is waiting')
+        self.assertContains(response, 'Install the app and sign in')
+        self.assertContains(response, f'href="{reverse("tester_tutorial")}#today"')
+        # Not on the tutorial page itself, where today's task is marked instead.
+        response = self.client.get(reverse('tester_tutorial'), secure=True)
+        self.assertNotContains(response, 'your app tester task is waiting')
+        self.assertContains(response, 'id="today"')
+        # Closing it hides it for the rest of the day...
+        self.client.post(reverse('tester_task_bubble_dismiss'), {'next': home}, secure=True)
+        self.assertNotContains(self.client.get(home, secure=True), 'your app tester task is waiting')
+        # ...but a fresh login shows it again, until the task is done.
+        self.client.logout()
+        self.client.login(username=enrolment.user.email, password='pass12345')
+        self.assertContains(self.client.get(home, secure=True), 'your app tester task is waiting')
+        self.client.post(reverse('tester_complete_task', args=[1]), secure=True)
+        self.assertNotContains(self.client.get(home, secure=True), 'your app tester task is waiting')
 
     def test_tutorial_page_and_mark_done(self):
         from .testers import enrol

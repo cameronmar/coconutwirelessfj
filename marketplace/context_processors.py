@@ -79,3 +79,35 @@ def tester_welcome(request):
         'tester_reward_slots': TESTER_REWARD_SLOTS,
         'tester_reward_credit': f'{TESTER_REWARD_CREDIT:,.0f}',
     }
+
+
+def tester_task_due(request):
+    """The "today's app tester task is waiting" pop-up bubble: shown on
+    whatever page an enrolled tester opens while today's task isn't done,
+    with one button straight to the task. Closing it hides it for the rest
+    of the day (kept in the session, so a fresh login shows it again). Not
+    shown on the tutorial page itself, where the task is already in front
+    of them."""
+    from django.utils import timezone
+
+    from . import testers
+    from .models import TESTER_PROGRAM_DAYS, TesterEnrolment
+    user = getattr(request, 'user', None)
+    if not (user and user.is_authenticated):
+        return {}
+    match = getattr(request, 'resolver_match', None)
+    if match and match.url_name == 'tester_tutorial':
+        return {}
+    if request.session.get('tester_task_bubble_dismissed') == timezone.localdate().isoformat():
+        return {}
+    enrolment = TesterEnrolment.objects.filter(user=user, status=TesterEnrolment.STATUS_ENROLLED).first()
+    if not enrolment:
+        return {}
+    task = testers.todays_task_due(enrolment)
+    if not task:
+        return {}
+    return {
+        'tester_task_due': task,
+        'tester_task_total_days': TESTER_PROGRAM_DAYS,
+        'tester_task_restarted': enrolment.restarted_on == timezone.localdate(),
+    }

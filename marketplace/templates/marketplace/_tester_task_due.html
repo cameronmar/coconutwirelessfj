@@ -1,0 +1,35 @@
+{% comment %}
+"Today's app tester task is waiting" pop-up bubble
+(context_processors.tester_task_due). One button goes straight to today's
+task on the tutorial page, where it can be marked as done. The × hides the
+bubble for the rest of the day.
+{% endcomment %}
+<style>
+.td-bubble{position:fixed;right:20px;bottom:20px;z-index:1000;width:360px;max-width:calc(100vw - 32px);background:var(--white);border-radius:16px;box-shadow:0 10px 40px rgba(0,50,80,.25);padding:20px 20px 18px;font-size:.9rem;line-height:1.5;}
+.td-bubble h3{margin:0 24px 6px 0;font-size:1.1rem;}
+.td-bubble p{margin:0 0 12px;color:var(--muted);}
+.td-task{background:var(--blue-light);border-radius:10px;padding:10px 12px;margin:0 0 14px;color:var(--text);}
+.td-task small{display:block;font-weight:700;color:var(--blue);font-size:.75rem;}
+.td-task strong{display:block;}
+.td-close{position:absolute;top:8px;right:10px;background:none;border:none;font-size:1.3rem;line-height:1;cursor:pointer;color:var(--muted);padding:4px;}
+.td-go{display:block;text-align:center;padding:11px;}
+@media (max-width:480px){.td-bubble{right:16px;left:16px;bottom:16px;width:auto;max-width:none;}}
+</style>
+<div class="td-bubble" role="dialog" aria-labelledby="tdTitle" id="testerTaskDue">
+  <form method="post" action="{% url 'tester_task_bubble_dismiss' %}">
+    {% csrf_token %}
+    <input type="hidden" name="next" value="{{ request.get_full_path }}">
+    <button type="submit" class="td-close" aria-label="Close">×</button>
+  </form>
+  <h3 id="tdTitle">Bula{% if user.first_name %} {{ user.first_name }}{% endif %}, your app tester task is waiting 🥥</h3>
+  {% if tester_task_restarted %}
+  <p>You missed a day, so your {{ tester_task_total_days }} days in a row have started again from Day 1.</p>
+  {% else %}
+  <p>Do it today to keep your {{ tester_task_total_days }} days in a row going. If you miss a day, the count starts again.</p>
+  {% endif %}
+  <div class="td-task">
+    <small>Day {{ tester_task_due.day }} of {{ tester_task_total_days }}</small>
+    <strong>{{ tester_task_due.title }}</strong>
+  </div>
+  <a href="{% url 'tester_tutorial' %}#today" class="btn btn-primary td-go">Do today's task →</a>
+</div>

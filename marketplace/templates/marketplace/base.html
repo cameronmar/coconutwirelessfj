@@ -116,7 +116,7 @@
 
 {% block scripts %}{% endblock %}
 
-{% if show_tester_welcome %}{% include "marketplace/_tester_welcome.html" %}{% endif %}
+{% if show_tester_welcome %}{% include "marketplace/_tester_welcome.html" %}{% elif tester_task_due %}{% include "marketplace/_tester_task_due.html" %}{% endif %}
 
 {% if user.is_authenticated %}
 <script>
