@@ -5186,3 +5186,91 @@ class AppTesterProgramTests(TestCase):
         self.client.post(reverse('delete_account'), {'password': 'pass12345', 'confirm': 'on'}, secure=True)
         enrolment.refresh_from_db()
         self.assertEqual(enrolment.status, TesterEnrolment.STATUS_WITHDRAWN)
+
+
+@override_settings(ADMIN_EMAIL='admin@example.com', CHILD_SAFETY_CONTACT_EMAIL='safety@example.com')
+class SupportInboxTests(TestCase):
+    """Contact page messages are saved to the admin Support Inbox, and the
+    alert email links straight to the saved message."""
+
+    DATA = {'name': 'Ana', 'email': 'ana@example.com', 'topic': 'general', 'subject': 'Help', 'message': 'Hello there'}
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()  # contact form is rate limited per IP
+        self.admin_user = User.objects.create_superuser(email='inboxboss@example.com', password='pass12345')
+
+    def test_message_is_saved_and_email_links_to_it(self):
+        from django.core import mail
+        from .models import SupportMessage
+        self.client.post(reverse('contact_support'), self.DATA, secure=True)
+        msg = SupportMessage.objects.get()
+        self.assertEqual((msg.subject, msg.email, msg.status), ('Help', 'ana@example.com', SupportMessage.STATUS_NEW))
+        self.assertTrue(msg.email_alert_sent)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ['admin@example.com'])
+        self.assertEqual(mail.outbox[0].reply_to, ['ana@example.com'])
+        self.assertIn(reverse('admin:marketplace_supportmessage_change', args=[msg.pk]), mail.outbox[0].body)
+
+    def test_logged_in_sender_is_linked_to_their_account(self):
+        from .models import SupportMessage
+        user = User.objects.create_user(email='member@example.com', password='pass12345', role=User.ROLE_CLIENT)
+        self.client.login(username=user.email, password='pass12345')
+        self.client.post(reverse('contact_support'), {**self.DATA, 'email': user.email}, secure=True)
+        self.assertEqual(SupportMessage.objects.get().user, user)
+
+    def test_child_safety_message_goes_to_child_safety_contact(self):
+        from django.core import mail
+        self.client.post(reverse('contact_support'), {**self.DATA, 'topic': 'child_safety'}, secure=True)
+        self.assertEqual(mail.outbox[0].to, ['safety@example.com'])
+        self.assertTrue(mail.outbox[0].subject.startswith('[URGENT'))
+
+    @override_settings(ADMIN_EMAIL='')
+    def test_message_is_kept_when_no_admin_email_is_set(self):
+        from .models import SupportMessage
+        self.client.post(reverse('contact_support'), self.DATA, secure=True)
+        self.assertFalse(SupportMessage.objects.get().email_alert_sent)
+
+    def test_inbox_admin_pages_load_and_resolve_action_works(self):
+        from .models import SupportMessage
+        msg = SupportMessage.objects.create(topic='general', name='Ana', email='ana@example.com', subject='Hi', message='Yo')
+        self.client.login(username=self.admin_user.email, password='pass12345')
+        self.assertEqual(self.client.get(reverse('admin:marketplace_supportmessage_changelist'), secure=True).status_code, 200)
+        response = self.client.get(reverse('admin:marketplace_supportmessage_change', args=[msg.pk]), secure=True)
+        self.assertContains(response, 'Reply by email')
+        self.client.post(reverse('admin:marketplace_supportmessage_changelist'),
+                         {'action': 'mark_resolved', '_selected_action': [msg.pk]}, secure=True)
+        msg.refresh_from_db()
+        self.assertEqual(msg.status, SupportMessage.STATUS_RESOLVED)
+        self.assertEqual(msg.handled_by, self.admin_user)
+
+
+class AdminMenuTests(TestCase):
+    """The admin side menu is grouped (Admin, Users, Jobs, ...) and no
+    registered model is left out of it."""
+
+    def setUp(self):
+        self.admin_user = User.objects.create_superuser(email='menuboss@example.com', password='pass12345')
+        self.client.login(username=self.admin_user.email, password='pass12345')
+
+    def test_index_shows_groups_with_new_message_count(self):
+        from .models import SupportMessage
+        SupportMessage.objects.create(topic='general', name='A', email='a@example.com', subject='s', message='m')
+        response = self.client.get(reverse('admin:index'), secure=True)
+        self.assertEqual(response.status_code, 200)
+        names = [g['name'] for g in response.context['app_list']]
+        self.assertEqual(names[:3], ['Admin', 'Users', 'Jobs'])
+        admin_models = [m['name'] for m in response.context['app_list'][0]['models']]
+        self.assertIn('Support inbox (1)', admin_models)
+        self.assertIn('Child safety reports', admin_models)
+        users_models = [m['name'] for m in response.context['app_list'][1]['models']]
+        self.assertEqual(users_models[:4], ['All users', 'Clients', 'Tradies (Local Pros)', 'Suppliers'])
+
+    def test_every_registered_model_has_a_group(self):
+        response = self.client.get(reverse('admin:index'), secure=True)
+        self.assertNotIn('Other', [g['name'] for g in response.context['app_list']])
+
+    def test_sidebar_renders_on_a_model_page(self):
+        response = self.client.get(reverse('admin:marketplace_user_changelist') + '?role__exact=client', secure=True)
+        self.assertContains(response, 'Support inbox')
+        self.assertContains(response, 'Clients')

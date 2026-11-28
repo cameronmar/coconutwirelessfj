@@ -37,6 +37,7 @@ from .models import (
     QuotingAppointmentSlot,
     ServiceSearch,
     SocialAccount,
+    SupportMessage,
     Sponsor,
     SupplyCategory,
     SupplierProfile,
@@ -1722,6 +1723,102 @@ class ContentReportAdmin(admin.ModelAdmin):
     def mark_dismissed(self, request, queryset):
         updated = queryset.update(status=ContentReport.STATUS_DISMISSED, reviewed_by=request.user, reviewed_at=timezone.now())
         messages.success(request, f'{updated} report(s) dismissed.')
+
+
+@admin.register(SupportMessage)
+class SupportMessageAdmin(admin.ModelAdmin):
+    """The Support Inbox — every Contact page message (views.contact_support).
+    Child safety messages and anything still New sort to the top."""
+    list_display = ('safety_flag', 'subject', 'topic', 'status_badge', 'sender', 'account_link', 'created_at', 'email_alert_sent')
+    list_display_links = ('subject',)
+    list_filter = ('status', 'topic', 'email_alert_sent', 'created_at')
+    search_fields = ('subject', 'message', 'name', 'email', 'user__email')
+    readonly_fields = ('topic', 'name', 'email', 'reply_link', 'account_link', 'subject', 'message',
+                       'created_at', 'email_alert_sent', 'handled_by', 'handled_at')
+    actions = ['mark_in_progress', 'mark_resolved', 'mark_new']
+    date_hierarchy = 'created_at'
+
+    fieldsets = (
+        ('Message', {'fields': ('topic', 'subject', 'message', 'created_at')}),
+        ('From', {'fields': ('name', 'email', 'reply_link', 'account_link')}),
+        ('Handling', {
+            'fields': ('status', 'admin_notes', 'handled_by', 'handled_at', 'email_alert_sent'),
+            'description': '"Email alert sent" is off when the notification email failed or ADMIN_EMAIL '
+                           'isn\'t set — the message is still saved here.',
+        }),
+    )
+
+    def get_queryset(self, request):
+        from django.db.models import Case, IntegerField, Value, When
+        return super().get_queryset(request).select_related('user').annotate(
+            _priority=Case(
+                When(topic=SupportMessage.TOPIC_CHILD_SAFETY, status=SupportMessage.STATUS_NEW, then=Value(0)),
+                When(status=SupportMessage.STATUS_NEW, then=Value(1)),
+                When(status=SupportMessage.STATUS_IN_PROGRESS, then=Value(2)),
+                default=Value(3),
+                output_field=IntegerField(),
+            )
+        ).order_by('_priority', '-created_at')
+
+    def has_add_permission(self, request):
+        # Messages only come in through the Contact page.
+        return False
+
+    def save_model(self, request, obj, form, change):
+        if change and 'status' in form.changed_data:
+            obj.handled_by = request.user
+            obj.handled_at = timezone.now()
+        super().save_model(request, obj, form, change)
+
+    @admin.display(description='', boolean=True)
+    def safety_flag(self, obj):
+        return obj.is_child_safety
+
+    @admin.display(description='Status', ordering='status')
+    def status_badge(self, obj):
+        colours = {
+            SupportMessage.STATUS_NEW: '#c0392b',
+            SupportMessage.STATUS_IN_PROGRESS: '#d68910',
+            SupportMessage.STATUS_RESOLVED: '#1e8449',
+        }
+        return format_html(
+            '<strong style="color:{}">{}</strong>', colours.get(obj.status, '#555'), obj.get_status_display(),
+        )
+
+    @admin.display(description='From', ordering='email')
+    def sender(self, obj):
+        return f'{obj.name} <{obj.email}>'
+
+    @admin.display(description='Account')
+    def account_link(self, obj):
+        if not obj.user_id:
+            return 'Not logged in'
+        url = reverse('admin:marketplace_user_change', args=[obj.user_id])
+        return format_html('<a href="{}">{} ({})</a>', url, obj.user.email, obj.user.get_role_display() or 'no role')
+
+    @admin.display(description='Reply')
+    def reply_link(self, obj):
+        from urllib.parse import quote
+        return format_html(
+            '<a class="button" href="mailto:{}?subject={}">Reply by email</a>',
+            obj.email, quote(f'Re: {obj.subject}'),
+        )
+
+    def _set_status(self, request, queryset, status, label):
+        updated = queryset.update(status=status, handled_by=request.user, handled_at=timezone.now())
+        messages.success(request, f'{updated} message(s) marked as {label}.')
+
+    @admin.action(description='Mark selected as in progress')
+    def mark_in_progress(self, request, queryset):
+        self._set_status(request, queryset, SupportMessage.STATUS_IN_PROGRESS, 'in progress')
+
+    @admin.action(description='Mark selected as resolved')
+    def mark_resolved(self, request, queryset):
+        self._set_status(request, queryset, SupportMessage.STATUS_RESOLVED, 'resolved')
+
+    @admin.action(description='Mark selected as new (unread)')
+    def mark_new(self, request, queryset):
+        self._set_status(request, queryset, SupportMessage.STATUS_NEW, 'new')
 
 
 @admin.register(UserBlock)

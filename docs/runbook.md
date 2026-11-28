@@ -38,6 +38,14 @@
   - root cause (if known)
   - remediation and prevention actions
 
+## Admin menu and Support Inbox
+
+The admin side menu is grouped by job: **Admin** (support inbox, reports, notices, billing, settings), **Users** (all users, clients, tradies, suppliers), **Jobs**, **Market & suppliers**, **Categories**, **App testers** and **Staff permissions**. The groups are set in `marketplace/admin_site.py`. A newly registered model shows up under **Other** until it's added to a group there.
+
+Every Contact page message is saved to **Admin → Support inbox**. The menu shows how many are New. Each message also sends an alert email to `ADMIN_EMAIL` with a link to the saved message. Child safety messages go to `CHILD_SAFETY_CONTACT_EMAIL` instead. Reply from the email or from the **Reply by email** button, then set the status to In progress or Resolved. If the "Email alert sent" box is off, the alert email failed or `ADMIN_EMAIL` isn't set; the message is still in the inbox.
+
+**Admin → Child safety reports** is the Content Reports list filtered to child safety reports. Its alert emails also link straight to the report.
+
 ## Tradie Verification Operations
 
 Use Django Admin → **Tradie Profiles** for verification decisions:

@@ -84,6 +84,7 @@ from .models import (
     QuotingAppointmentSlot,
     ServiceSearch,
     SocialAccount,
+    SupportMessage,
     Sponsor,
     UserBlock,
     SupplierEnquiry,
@@ -298,18 +299,39 @@ def contact_support(request):
                 who = f'{request.user.full_name} ({request.user.email}, {request.user.get_role_display()})'
             else:
                 who = f'{cd["name"]} ({cd["email"]}) — not logged in'
-            topic_label = dict(ContactSupportForm.TOPIC_CHOICES).get(cd['topic'], cd['topic'])
-            subject_prefix = 'URGENT — Child safety concern' if cd['topic'] == ContactSupportForm.TOPIC_CHILD_SAFETY else topic_label
-            notify_admin(
+            # Saved first so the admin Support Inbox always has it, even if the
+            # alert email below fails or ADMIN_EMAIL isn't configured.
+            support_message = SupportMessage.objects.create(
+                topic=cd['topic'],
+                name=cd['name'],
+                email=cd['email'],
+                subject=cd['subject'],
+                message=cd['message'],
+                user=request.user if request.user.is_authenticated else None,
+            )
+            is_child_safety = support_message.is_child_safety
+            topic_label = support_message.get_topic_display()
+            subject_prefix = 'URGENT — Child safety concern' if is_child_safety else topic_label
+            admin_url = request.build_absolute_uri(
+                reverse('admin:marketplace_supportmessage_change', args=[support_message.pk])
+            )
+            sent = notify_admin(
                 subject=f'[{subject_prefix}] {cd["subject"]}',
                 body=(
                     f'From: {who}\n'
                     f'Topic: {topic_label}\n'
                     f'Time: {timezone.now().strftime("%d %B %Y, %H:%M")} UTC\n\n'
-                    f'{cd["message"]}'
+                    f'{cd["message"]}\n\n'
+                    f'Open in the Support Inbox: {admin_url}\n'
+                    'Reply to this email to answer the sender directly.'
                 ),
                 reply_to=[cd['email']],
+                # Same routing as child safety Content Reports: straight to
+                # the designated child safety contact.
+                to_email=settings.CHILD_SAFETY_CONTACT_EMAIL if is_child_safety else None,
             )
+            if sent:
+                SupportMessage.objects.filter(pk=support_message.pk).update(email_alert_sent=True)
             flash.success(request, "Thanks for reaching out — we've been notified and will be in touch soon.")
             return redirect('contact_support')
         for error_list in form.errors.values():
@@ -2405,7 +2427,8 @@ def report_content(request):
                     f'Type: {report.get_report_type_display()}\n'
                     f'Task: {task.title if task else "—"}\n'
                     f'Details: {form.cleaned_data["details"] or "(none provided)"}\n\n'
-                    'Review immediately in the admin Content Reports queue.'
+                    'Review immediately: '
+                    f'{request.build_absolute_uri(reverse("admin:marketplace_contentreport_change", args=[report.pk]))}'
                 ),
                 to_email=settings.CHILD_SAFETY_CONTACT_EMAIL,
             )
