@@ -2102,6 +2102,60 @@ class ContentReport(models.Model):
         return self.reason == self.REASON_CHILD_SAFETY
 
 
+class SupportMessage(models.Model):
+    """A message sent through the sitewide Contact page (views.contact_support).
+    Stored so the admin Support Inbox is the record of every enquiry — the
+    email sent to ADMIN_EMAIL (or the child safety contact) is only an alert
+    with a link back here, so nothing is lost if that email fails."""
+    TOPIC_GENERAL        = 'general'
+    TOPIC_REPORT_PROBLEM = 'report_problem'
+    TOPIC_CHILD_SAFETY   = 'child_safety'
+    TOPIC_CHOICES = [
+        (TOPIC_GENERAL,        'General inquiry'),
+        (TOPIC_REPORT_PROBLEM, 'Report a problem'),
+        (TOPIC_CHILD_SAFETY,   'Child safety concern'),
+    ]
+
+    STATUS_NEW         = 'new'
+    STATUS_IN_PROGRESS = 'in_progress'
+    STATUS_RESOLVED    = 'resolved'
+    STATUS_CHOICES = [
+        (STATUS_NEW,         'New'),
+        (STATUS_IN_PROGRESS, 'In progress'),
+        (STATUS_RESOLVED,    'Resolved'),
+    ]
+
+    topic   = models.CharField(max_length=20, choices=TOPIC_CHOICES, default=TOPIC_GENERAL, db_index=True)
+    name    = models.CharField(max_length=100)
+    email   = models.EmailField()
+    subject = models.CharField(max_length=150)
+    message = models.TextField()
+    # The logged-in account that sent it, if any. Kept if the account is later
+    # deleted (SET_NULL) — name/email above still say who it was.
+    user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='support_messages')
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    # False when the alert email couldn't be sent (ADMIN_EMAIL unset or the
+    # send failed) — the message is still here, it just needs checking.
+    email_alert_sent = models.BooleanField(default=False)
+
+    status      = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_NEW, db_index=True)
+    handled_by  = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='support_messages_handled')
+    handled_at  = models.DateTimeField(null=True, blank=True)
+    admin_notes = models.TextField(blank=True, help_text='Internal notes — never shown to the sender.')
+
+    class Meta:
+        ordering = ['-created_at']
+        verbose_name = 'Support Message'
+        verbose_name_plural = 'Support Inbox'
+
+    def __str__(self):
+        return f'{self.get_topic_display()}: {self.subject} ({self.email})'
+
+    @property
+    def is_child_safety(self):
+        return self.topic == self.TOPIC_CHILD_SAFETY
+
+
 class UserBlock(models.Model):
     """One-directional block: blocker no longer sends/receives Platform
     messages with blocked (see the block check in views.conversation and

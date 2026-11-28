@@ -10,7 +10,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from .constants import TOWN_CHOICES, EXPERIENCE_CHOICES, FOUNDING_MEMBER_SLOTS, FOUNDING_MEMBER_CREDIT
-from .models import User, TradieProfile, Task, Quote, Message, TradeCategory, TaskPhoto, MarketListing, MarketOrder, PlatformSettings, SupplyCategory, SupplierProfile, ContentReport
+from .models import User, TradieProfile, Task, Quote, Message, TradeCategory, TaskPhoto, MarketListing, MarketOrder, PlatformSettings, SupplyCategory, SupplierProfile, ContentReport, SupportMessage
 from . import workspaces
 
 
@@ -867,14 +867,12 @@ class PrivateReviewForm(forms.Form):
 # ── Contact / Support form ───────────────────────────────────────────────────
 
 class ContactSupportForm(forms.Form):
-    TOPIC_GENERAL        = 'general'
-    TOPIC_REPORT_PROBLEM = 'report_problem'
-    TOPIC_CHILD_SAFETY   = 'child_safety'
-    TOPIC_CHOICES = [
-        (TOPIC_GENERAL,        'General inquiry'),
-        (TOPIC_REPORT_PROBLEM, 'Report a problem'),
-        (TOPIC_CHILD_SAFETY,   'Child safety concern'),
-    ]
+    # Topics live on the SupportMessage model so the admin inbox and this
+    # form can never drift apart.
+    TOPIC_GENERAL        = SupportMessage.TOPIC_GENERAL
+    TOPIC_REPORT_PROBLEM = SupportMessage.TOPIC_REPORT_PROBLEM
+    TOPIC_CHILD_SAFETY   = SupportMessage.TOPIC_CHILD_SAFETY
+    TOPIC_CHOICES        = SupportMessage.TOPIC_CHOICES
     topic   = forms.ChoiceField(choices=TOPIC_CHOICES, initial=TOPIC_GENERAL, widget=_select())
     name    = forms.CharField(max_length=100, widget=_input('Your name'))
     email   = forms.EmailField(widget=_input('you@example.fj', type_='email'))

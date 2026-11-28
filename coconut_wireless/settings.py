@@ -95,7 +95,7 @@ if GOOGLE_LOGIN_ENABLED and not GOOGLE_OAUTH_CLIENT_ID:
 
 # ── Application definition ─────────────────────────────────────────────────────
 INSTALLED_APPS = [
-    'django.contrib.admin',
+    'marketplace.apps.CoconutAdminConfig',  # django.contrib.admin with a grouped side menu
     'django.contrib.auth',
     'django.contrib.contenttypes',
     'django.contrib.sessions',
