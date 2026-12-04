@@ -5274,3 +5274,109 @@ class AdminMenuTests(TestCase):
         response = self.client.get(reverse('admin:marketplace_user_changelist') + '?role__exact=client', secure=True)
         self.assertContains(response, 'Support inbox')
         self.assertContains(response, 'Clients')
+
+
+@override_settings(SITE_URL='https://coconutwireless.fj')
+class BulkPasswordResetTests(TestCase):
+    """Admin action + send_password_reset_links command."""
+
+    def setUp(self):
+        from .models import SocialAccount
+        self.superuser = User.objects.create_superuser(email='boss@example.com', password='pass12345', first_name='Boss')
+        self.staff = User.objects.create_user(
+            email='staff@example.com', password='pass12345', first_name='Staff',
+            role=User.ROLE_CLIENT, town='Suva', is_staff=True,
+        )
+        self.member = User.objects.create_user(
+            email='member@example.com', password='OldPass123', first_name='Member',
+            role=User.ROLE_CLIENT, town='Suva',
+        )
+        self.inactive = User.objects.create_user(
+            email='gone@example.com', password='pass12345', role=User.ROLE_CLIENT, town='Suva', is_active=False,
+        )
+        self.google_only = User.objects.create_user(
+            email='google@example.com', password=None, role=User.ROLE_CLIENT, town='Suva',
+        )
+        self.google_only.set_unusable_password()
+        self.google_only.save()
+        SocialAccount.objects.create(user=self.google_only, provider=SocialAccount.PROVIDER_GOOGLE, provider_uid='g-1')
+
+    def _recipients(self):
+        from django.core import mail
+        return sorted(addr for m in mail.outbox for addr in m.to)
+
+    def _run(self, *args):
+        from io import StringIO
+        from django.core.management import call_command
+        out = StringIO()
+        call_command('send_password_reset_links', *args, stdout=out, stderr=StringIO())
+        return out.getvalue()
+
+    def test_command_all_includes_admins_and_skips_inactive_and_google_only(self):
+        self._run('--all', '--yes')
+        self.assertEqual(self._recipients(), ['boss@example.com', 'member@example.com', 'staff@example.com'])
+
+    def test_command_admins_only(self):
+        self._run('--admins', '--yes')
+        self.assertEqual(self._recipients(), ['boss@example.com', 'staff@example.com'])
+
+    def test_command_specific_email(self):
+        self._run('--email', 'Member@Example.com', '--yes')
+        self.assertEqual(self._recipients(), ['member@example.com'])
+
+    def test_dry_run_sends_nothing(self):
+        out = self._run('--all', '--dry-run')
+        self.assertEqual(self._recipients(), [])
+        self.assertIn('boss@example.com [admin]', out)
+
+    @override_settings(SITE_URL='')
+    def test_command_refuses_without_site_url(self):
+        from django.core.management.base import CommandError
+        with self.assertRaises(CommandError):
+            self._run('--all', '--yes')
+        self.assertEqual(self._recipients(), [])
+
+    def test_link_from_bulk_email_works_and_old_password_kept_until_used(self):
+        from django.core import mail
+        self._run('--email', 'member@example.com', '--yes')
+        body = mail.outbox[0].body
+        self.assertIn('https://coconutwireless.fj/password-reset/', body)
+        self.assertIn('team has sent you this link', body)
+        self.member.refresh_from_db()
+        self.assertTrue(self.member.check_password('OldPass123'))
+
+        url = next(l for l in body.splitlines() if 'password-reset' in l).split('here: ', 1)[-1].strip()
+        path = url.replace('https://coconutwireless.fj', '')
+        resp = self.client.post(path, {'password': 'BrandNewPass456', 'password_confirm': 'BrandNewPass456'}, secure=True)
+        self.assertRedirects(resp, reverse('login'), fetch_redirect_response=False)
+        self.member.refresh_from_db()
+        self.assertTrue(self.member.check_password('BrandNewPass456'))
+
+    def _action_request(self, user):
+        from django.contrib.messages.storage.fallback import FallbackStorage
+        from django.test import RequestFactory
+        request = RequestFactory().post('/admin/marketplace/user/', secure=True)
+        request.user = user
+        request.session = {}
+        request._messages = FallbackStorage(request)
+        return request
+
+    def test_admin_action_sends_to_selected_users_including_admins(self):
+        from django.contrib import admin as django_admin
+        from .admin import UserAdmin
+        model_admin = UserAdmin(User, django_admin.site)
+        request = self._action_request(self.superuser)
+        model_admin.send_password_reset_links(request, User.objects.all())
+        self.assertEqual(self._recipients(), ['boss@example.com', 'member@example.com', 'staff@example.com'])
+
+    def test_admin_action_hidden_from_non_superuser_staff(self):
+        from django.contrib import admin as django_admin
+        from .admin import UserAdmin
+        from django.contrib.auth.models import Permission
+        # Give staff full rights on users, so the only thing stopping them is the superuser check.
+        self.staff.user_permissions.add(*Permission.objects.filter(content_type__app_label='marketplace', codename__endswith='_user'))
+        self.staff = User.objects.get(pk=self.staff.pk)
+        model_admin = UserAdmin(User, django_admin.site)
+        self.assertIn('grant_tester_access', model_admin.get_actions(self._action_request(self.staff)))
+        self.assertIn('send_password_reset_links', model_admin.get_actions(self._action_request(self.superuser)))
+        self.assertNotIn('send_password_reset_links', model_admin.get_actions(self._action_request(self.staff)))
