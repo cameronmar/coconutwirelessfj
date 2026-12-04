@@ -841,53 +841,12 @@ def password_reset_request(request):
         email = form.cleaned_data['email'].lower()
         user = User.objects.filter(email=email).first()
         if user and user.is_active:
-            from django.core.mail import send_mail
-
-            # A Google-only account (no usable password) sends an
-            # informational email instead of a reset link — never a reset
-            # link, which would let this flow silently *add* a password to
-            # an account that deliberately has none. The outward HTTP
-            # response stays identical either way (see the flash below) so
-            # this can't be used to enumerate which addresses use Google.
-            if not user.has_usable_password() and user.social_accounts.filter(provider=SocialAccount.PROVIDER_GOOGLE).exists():
-                send_mail(
-                    subject='About your Coconut Wireless Network account',
-                    message=(
-                        f'Bula {user.first_name},\n\n'
-                        f'Someone (hopefully you) tried to reset the password for this email address, '
-                        f"but your Coconut Wireless Network account signs in with Google and doesn't have a "
-                        f'password. Use the "Continue with Google" button on the login page instead.\n\n'
-                        f"If you didn't request this, you can safely ignore this email.\n\n"
-                        f'Vinaka,\nThe Coconut Wireless Network Team'
-                    ),
-                    from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', 'noreply@coconutwireless.fj'),
-                    recipient_list=[user.email],
-                    fail_silently=True,
-                )
-            else:
-                from django.contrib.auth.tokens import default_token_generator
-                from django.utils.encoding import force_bytes
-                from django.utils.http import urlsafe_base64_encode
-
-                uidb64 = urlsafe_base64_encode(force_bytes(user.pk))
-                token = default_token_generator.make_token(user)
-                reset_url = request.build_absolute_uri(
-                    reverse('password_reset_confirm', args=[uidb64, token])
-                )
-                send_mail(
-                    subject='Reset your Coconut Wireless Network password',
-                    message=(
-                        f'Bula {user.first_name},\n\n'
-                        f'Someone (hopefully you) requested a password reset for your account.\n\n'
-                        f'Reset your password here: {reset_url}\n\n'
-                        f"This link works once and expires after a while for your security. "
-                        f"If you didn't request this, you can safely ignore this email.\n\n"
-                        f'Vinaka,\nThe Coconut Wireless Network Team'
-                    ),
-                    from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', 'noreply@coconutwireless.fj'),
-                    recipient_list=[user.email],
-                    fail_silently=True,
-                )
+            # Google-only accounts get an informational email instead of a
+            # reset link (see password_resets.is_google_only). The outward
+            # response stays identical either way, so this can't be used to
+            # enumerate which addresses use Google.
+            from .password_resets import send_password_reset_email
+            send_password_reset_email(user, request=request)
         flash.success(request, "If that email is registered, we've sent a password reset link to it.")
         return redirect('login')
     return render(request, 'marketplace/password_reset_request.html', {'form': form})

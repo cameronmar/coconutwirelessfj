@@ -144,7 +144,7 @@ class UserAdmin(BaseUserAdmin):
     list_filter  = ['role', 'town', 'is_tester', 'is_market_founding_member', 'is_active', HasAcceptedTermsFilter]
     search_fields = ['email', 'first_name', 'last_name']
     actions = ['grant_tester_access', 'revoke_tester_access', 'show_app_tester_welcome',
-               'enrol_app_tester', 'migrate_to_local_pro']
+               'enrol_app_tester', 'migrate_to_local_pro', 'send_password_reset_links']
     readonly_fields = ['account_deleted_at', 'photo_id_link']
     inlines = [SocialAccountInline]
     fieldsets = (
@@ -194,6 +194,36 @@ class UserAdmin(BaseUserAdmin):
     def enrol_app_tester(self, request, queryset):
         enrolled = sum(1 for u in queryset if tester_program.enrol_user(u, enrolled_by=request.user))
         messages.success(request, f'Enrolled {enrolled} user(s) in the app tester tutorial. Anyone already enrolled was left as they were.')
+
+    def has_send_password_reset_permission(self, request):
+        # Superusers only: this can email reset links to other admins.
+        return request.user.is_superuser
+
+    @admin.action(
+        description='Email password reset link to selected users (incl. admins)',
+        permissions=['send_password_reset'],
+    )
+    def send_password_reset_links(self, request, queryset):
+        """Tick users (or "Select all N users" to include everyone) and run.
+        Current passwords keep working until each person uses their link."""
+        from . import password_resets as pr
+
+        results = pr.send_bulk_password_resets(queryset.order_by('pk'), request=request)
+        sent = len(results.get(pr.SENT_RESET_LINK, []))
+        messages.success(request, f'Password reset link emailed to {sent} user(s).')
+        notes = []
+        if results.get(pr.SKIPPED_GOOGLE_ONLY):
+            notes.append(f'{len(results[pr.SKIPPED_GOOGLE_ONLY])} skipped — Google sign-in only, no password to reset')
+        if results.get(pr.SKIPPED_INACTIVE):
+            notes.append(f'{len(results[pr.SKIPPED_INACTIVE])} skipped — inactive or deleted account')
+        if results.get(pr.SKIPPED_NO_EMAIL):
+            notes.append(f'{len(results[pr.SKIPPED_NO_EMAIL])} skipped — no email address')
+        if notes:
+            messages.info(request, '; '.join(notes) + '.')
+        failed = results.get(pr.FAILED, [])
+        if failed:
+            shown = ', '.join(u.email for u in failed[:10]) + (' …' if len(failed) > 10 else '')
+            messages.error(request, f'{len(failed)} email(s) failed to send: {shown}')
 
     @admin.action(description='Migrate to Local Pro (one at a time)')
     def migrate_to_local_pro(self, request, queryset):
